@@ -805,7 +805,12 @@ class RenogyActiveBluetoothCoordinator(
                     "Starting sustained Smart Shunt subscription for %s",
                     self.address,
                 )
-                run_task = self.hass.async_create_task(subscription.run())
+                # Run the session as a background task so Home Assistant does not
+                # wait for it (it never finishes) before completing startup.
+                run_task = self.hass.async_create_background_task(
+                    subscription.run(),
+                    name=f"renogy_shunt_session_{self.address}",
+                )
 
                 while not run_task.done():
                     try:
