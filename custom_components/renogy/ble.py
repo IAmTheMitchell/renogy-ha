@@ -67,8 +67,7 @@ if TYPE_CHECKING:
 SHUNT_FORCE_UPDATE_INTERVAL_SECONDS = 300
 SHUNT_STARTUP_READY_TIMEOUT_SECONDS = 30.0
 SHUNT_NOTIFICATION_TIMEOUT_SECONDS = 60.0
-SHUNT_WATCHDOG_CHECK_INTERVAL_SECONDS = 5.0
-SHUNT_RECONNECT_DELAY_SECONDS = 10.0
+SHUNT_SUBSCRIPTION_RESTART_DELAY_SECONDS = 10.0
 
 
 class RenogyActiveBluetoothCoordinator(
@@ -146,8 +145,6 @@ class RenogyActiveBluetoothCoordinator(
         self._shunt_startup_gate_complete = False
         self._last_sustained_shunt_push = 0.0
         self._last_sustained_shunt_data: dict[str, Any] = {}
-        # Updated whenever the subscription delivers a valid parsed reading.
-        self._last_sustained_shunt_notification = 0.0
         self._shunt_subscription: ShuntSubscription | None = None
 
         # Add required properties for Home Assistant CoordinatorEntity compatibility
@@ -419,13 +416,11 @@ class RenogyActiveBluetoothCoordinator(
     async def async_shutdown(self) -> None:
         """Stop polling and release any persistent BLE sessions."""
         self.async_stop()
-        if self._shunt_subscription is not None:
-            await self._shunt_subscription.close()
-        if self._shunt_listener_task is not None:
-            try:
-                await self._shunt_listener_task
-            except asyncio.CancelledError:
-                pass
+        if (task := self._shunt_listener_task) is not None:
+            # The supervisor owns cleanup. A shutdown timeout must not cancel it again.
+            await asyncio.wait({task})
+            if not task.cancelled():
+                task.result()
             self._shunt_listener_task = None
 
         close_client = getattr(self._ble_client, "close", None)
@@ -622,7 +617,6 @@ class RenogyActiveBluetoothCoordinator(
     def _publish_sustained_shunt_update(self, parsed_data: dict[str, Any]) -> None:
         """Publish normalized library readings and update HA availability."""
         now = time.monotonic()
-        self._last_sustained_shunt_notification = now
         changed = any(
             parsed_data.get(key) != self._last_sustained_shunt_data.get(key)
             for key in (
@@ -780,14 +774,12 @@ class RenogyActiveBluetoothCoordinator(
         return device if device.should_retry_connection else None
 
     async def _shunt_notification_loop(self) -> None:
-        """Run and supervise the sustained Shunt subscription with recovery."""
+        """Supervise Home Assistant's sustained subscription without owning BLE I/O."""
         await self._async_wait_for_shunt_startup_ready()
+        client = cast("ShuntBleClient", self._ble_client)
 
         while True:
-            subscription: ShuntSubscription | None = None
-            run_task: asyncio.Task[Any] | None = None
             try:
-                client = cast("ShuntBleClient", self._ble_client)
                 subscription = client.subscribe(
                     resolve_device=self._resolve_shunt_device,
                     rediscover_device=lambda address: (
@@ -797,98 +789,26 @@ class RenogyActiveBluetoothCoordinator(
                     ),
                     on_update=self._publish_sustained_shunt_update,
                     on_error=self._handle_shunt_error,
+                    notification_timeout=SHUNT_NOTIFICATION_TIMEOUT_SECONDS,
                 )
                 self._shunt_subscription = subscription
-                # Allow a full watchdog interval for the first valid reading.
-                self._last_sustained_shunt_notification = time.monotonic()
-                self.logger.debug(
-                    "Starting sustained Smart Shunt subscription for %s",
-                    self.address,
-                )
-                # Run the session as a background task so Home Assistant does not
-                # wait for it (it never finishes) before completing startup.
-                run_task = self.hass.async_create_background_task(
-                    subscription.run(),
-                    name=f"renogy_shunt_session_{self.address}",
-                )
-
-                while not run_task.done():
+                try:
+                    await subscription.run()
+                finally:
                     try:
-                        await asyncio.wait_for(
-                            asyncio.shield(run_task),
-                            timeout=SHUNT_WATCHDOG_CHECK_INTERVAL_SECONDS,
-                        )
-                    except TimeoutError:
-                        elapsed = (
-                            time.monotonic()
-                            - self._last_sustained_shunt_notification
-                        )
-                        if elapsed >= SHUNT_NOTIFICATION_TIMEOUT_SECONDS:
-                            error = RuntimeError(
-                                "No valid Smart Shunt updates received for "
-                                f"{elapsed:.0f} seconds"
-                            )
-                            self.logger.warning(
-                                "%s from %s; restarting BLE subscription",
-                                error,
-                                self.address,
-                            )
-                            self._handle_shunt_error(error)
-                            break
-
-                if run_task.done() and not run_task.cancelled():
-                    error = run_task.exception()
-                    if error is not None:
-                        self.logger.warning(
-                            "Smart Shunt subscription stopped for %s: %s; "
-                            "restarting",
-                            self.address,
-                            error,
-                            exc_info=(type(error), error, error.__traceback__),
-                        )
-                    else:
-                        self.logger.warning(
-                            "Smart Shunt subscription exited for %s; restarting",
-                            self.address,
-                        )
-
-            except asyncio.CancelledError:
-                raise
+                        await subscription.close()
+                    finally:
+                        self._shunt_subscription = None
+                raise RuntimeError("Subscription exited")
             except Exception as err:
                 self._handle_shunt_error(err)
                 self.logger.warning(
-                    "Unable to run Smart Shunt subscription for %s: %s",
+                    "Smart Shunt subscription for %s stopped: %s; restarting",
                     self.address,
                     err,
-                    exc_info=True,
                 )
-            finally:
-                if run_task is not None and not run_task.done():
-                    run_task.cancel()
-                    try:
-                        await run_task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception as err:
-                        self.logger.debug(
-                            "Smart Shunt subscription task ended during cleanup: %s",
-                            err,
-                        )
-                if subscription is not None:
-                    try:
-                        await subscription.close()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as err:
-                        self.logger.debug(
-                            "Error closing Smart Shunt subscription for %s: %s",
-                            self.address,
-                            err,
-                        )
-                if self._shunt_subscription is subscription:
-                    self._shunt_subscription = None
 
-            await asyncio.sleep(SHUNT_RECONNECT_DELAY_SECONDS)
+            await asyncio.sleep(SHUNT_SUBSCRIPTION_RESTART_DELAY_SECONDS)
 
     async def _read_device_data(
         self, service_info: BluetoothServiceInfoBleak | None
