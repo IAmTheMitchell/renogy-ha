@@ -5,6 +5,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: release-main
+  queue: max
+
 permissions:
   contents: write
   pull-requests: write
@@ -16,9 +20,83 @@ jobs:
     outputs:
       release_created: ${{ steps.release-please.outputs.release_created }}
       tag_name: ${{ steps.release-please.outputs.tag_name }}
+      prs_created: ${{ steps.release-please.outputs.prs_created }}
+      prs: ${{ steps.release-please.outputs.prs }}
     steps:
       - uses: googleapis/release-please-action@v5.0.0
         id: release-please
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           config-file: release-please-config.json
+
+  beta-release:
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Publish beta for the release PR
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEASE_PRS: ${{ needs.release-please.outputs.prs }}
+        with:
+          script: |
+            const releaseBranch = "release-please--branches--main";
+            const releasePr = JSON.parse(process.env.RELEASE_PRS).find(
+              pr => pr.number > 0 && pr.headBranchName === releaseBranch && pr.baseBranchName === "main",
+            );
+            if (!releasePr) {
+              core.info("Release Please did not update the main release PR.");
+              return;
+            }
+
+            const repo = context.repo;
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: releasePr.number });
+            if (pr.state !== "open" || pr.base.ref !== "main" || pr.head.ref !== releaseBranch ||
+                pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) {
+              core.info("The PR is no longer an open release PR from this repository.");
+              return;
+            }
+
+            const sha = pr.head.sha;
+            const version = /^chore\(main\): release v?([0-9]+\.[0-9]+\.[0-9]+)$/.exec(pr.title)?.[1];
+            if (!version || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error("The release PR must have a valid version and head SHA.");
+            }
+
+            const prefix = `v${version}-beta.`;
+            const releases = await github.paginate(github.rest.repos.listReleases, { ...repo, per_page: 100 });
+            const iteration = tag => {
+              const suffix = tag.startsWith(prefix) ? tag.slice(prefix.length) : "";
+              return /^[0-9]+$/.test(suffix) ? Number(suffix) : 0;
+            };
+            if (releases.some(release => iteration(release.tag_name) && release.target_commitish === sha)) {
+              core.info(`A beta already exists for ${sha}.`);
+              return;
+            }
+
+            // Include tags without releases so an existing tag cannot point the new release elsewhere.
+            const { data: refs } = await github.rest.git.listMatchingRefs({ ...repo, ref: `tags/${prefix}` });
+            const highest = Math.max(
+              0,
+              ...releases.map(release => iteration(release.tag_name)),
+              ...refs.map(ref => iteration(ref.ref.slice("refs/tags/".length))),
+            );
+            const tag = `${prefix}${highest + 1}`;
+            await github.rest.repos.createRelease({
+              ...repo,
+              tag_name: tag,
+              target_commitish: sha,
+              name: tag,
+              body: [
+                `Beta release for Release Please PR #${pr.number}.`,
+                "",
+                `Target release: v${version}`,
+                `Source commit: ${sha}`,
+                `Source PR: ${pr.html_url}`,
+              ].join("\n"),
+              prerelease: true,
+              draft: false,
+            });
