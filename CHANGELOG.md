@@ -1,6 +1,18 @@
 # CHANGELOG
 
 
+## [0.14.0](https://github.com/IAmTheMitchell/renogy-ha/compare/v0.13.0...v0.14.0) (2026-12-24)
+
+
+### Features
+
+* add Smart Shunt temperature sensor using renogy-ble 2.13.1 ([#272](https://github.com/IAmTheMitchell/renogy-ha/issues/272)) ([b5f79d5](https://github.com/IAmTheMitchell/renogy-ha/commit/b5f79d57121a9568f88ec58998b9a1f9b3f6928b))
+
+
+### Bug Fixes
+
+* restart Smart Shunt subscription when notifications stall ([#304](https://github.com/IAmTheMitchell/renogy-ha/issues/304)) ([7283f2c](https://github.com/IAmTheMitchell/renogy-ha/commit/7283f2c483ab8689ce25a3f5e2208ccf470cbc0a))
+
 ## [0.13.0](https://github.com/IAmTheMitchell/renogy-ha/compare/v0.12.0...v0.13.0) (2026-11-26)
 
 
