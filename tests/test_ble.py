@@ -966,14 +966,102 @@ def test_sustained_shunt_shutdown_awaits_subscription_and_avoids_duplicate_task(
         coordinator.async_start()
         assert coordinator._shunt_listener_task is task
         assert coordinator._ble_client.subscribe.call_count == 1
+        assert (
+            coordinator._ble_client.subscribe.call_args.kwargs["notification_timeout"]
+            == 60
+        )
         unsubscribe()
         await coordinator.async_shutdown()
         assert task.cancelled()
         assert cleaned.is_set()
         assert coordinator._shunt_listener_task is None
-        assert sub.close.await_count >= 1
+        sub.close.assert_awaited_once()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [None, TimeoutError("Library timed out"), RuntimeError("Library failed")]
+)
+async def test_sustained_shunt_restarts_terminated_subscriptions(monkeypatch, error):
+    """Normal exits and errors count as failures, then a fresh session can recover."""
+    module, coordinator = _sustained_coordinator()
+    coordinator.hass.async_create_background_task = lambda coro, **kwargs: (
+        asyncio.create_task(coro)
+    )
+    monkeypatch.setattr(module, "SHUNT_SUBSCRIPTION_RESTART_DELAY_SECONDS", 0)
+    recovered = asyncio.Event()
+    reading = {"shunt_voltage": 13.2}
+    coordinator._publish_sustained_shunt_update(reading)
+
+    async def end_session():
+        if error is not None:
+            raise error
+
+    first = MagicMock(run=end_session, close=AsyncMock())
+
+    async def recover():
+        first.close.assert_awaited_once()
+        assert coordinator.last_update_success is False
+        assert coordinator.device.failure_count == 1
+        coordinator._publish_sustained_shunt_update(reading)
+        recovered.set()
+        await asyncio.Future()
+
+    second = MagicMock(run=recover, close=AsyncMock())
+    coordinator._ble_client.subscribe = MagicMock(side_effect=[first, second])
+    coordinator.async_start()
+    try:
+        await asyncio.wait_for(recovered.wait(), 1)
+        assert coordinator._ble_client.subscribe.call_count == 2
+        assert coordinator.last_update_success is True
+        assert coordinator.device.failure_count == 0
+        assert coordinator.data == reading
+    finally:
+        await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sustained_shunt_shutdown_timeout_leaves_cleanup_running():
+    """An unload timeout cannot interrupt the subscription's bounded cleanup."""
+    _, coordinator = _sustained_coordinator()
+    coordinator.hass.async_create_background_task = lambda coro, **kwargs: (
+        asyncio.create_task(coro)
+    )
+    started = asyncio.Event()
+    closing = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+
+    async def run():
+        started.set()
+        await asyncio.Future()
+
+    async def close():
+        closing.set()
+        await finish_cleanup.wait()
+
+    subscription = MagicMock(run=run, close=AsyncMock(side_effect=close))
+    coordinator._ble_client.subscribe = MagicMock(return_value=subscription)
+    coordinator.async_start()
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        listener = coordinator._shunt_listener_task
+        shutdown = asyncio.create_task(coordinator.async_shutdown())
+        await asyncio.wait_for(closing.wait(), 1)
+        shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        assert not listener.done()
+        assert coordinator._shunt_subscription is subscription
+    finally:
+        finish_cleanup.set()
+        await asyncio.wait_for(coordinator.async_shutdown(), 1)
+
+    assert listener.cancelled()
+    assert coordinator._ble_client.subscribe.call_count == 1
+    assert coordinator._shunt_subscription is None
+    subscription.close.assert_awaited_once()
 
 
 def test_sustained_shunt_shutdown_during_startup_unsubscribes():
@@ -1587,6 +1675,9 @@ def test_sustained_shunt_with_real_library_subscription() -> None:
             hass = MagicMock()
             hass.state = module.CoreState.running
             hass.loop = asyncio.get_running_loop()
+            clock = hass.loop.time
+            advance = 0.0
+            hass.loop.time = lambda: clock() + advance
             def create_task(coro, **kw):
                 return asyncio.create_task(coro)
             hass.async_create_background_task = create_task
@@ -1603,17 +1694,27 @@ def test_sustained_shunt_with_real_library_subscription() -> None:
             module.bluetooth.async_last_service_info.return_value = info
             fresh_device = info.device
             module.bluetooth.async_ble_device_from_address.return_value = fresh_device
-            started = asyncio.Event()
-            transport = MagicMock(is_connected=True)
+            started, restarted, failed = (asyncio.Event() for _ in range(3))
             handlers = []
-            async def start_notify(uuid, handler):
-                handlers.append(handler)
-                started.set()
-            transport.start_notify = AsyncMock(side_effect=start_notify)
-            transport.stop_notify = AsyncMock()
-            transport.disconnect = AsyncMock()
+            def make_transport(ready):
+                async def start_notify(uuid, handler):
+                    handlers.append(handler)
+                    ready.set()
+                return MagicMock(
+                    is_connected=True,
+                    start_notify=AsyncMock(side_effect=start_notify),
+                    stop_notify=AsyncMock(),
+                    disconnect=AsyncMock(),
+                )
+            first, second = map(make_transport, (started, restarted))
             shunt.clear_cache = AsyncMock(return_value=True)
-            shunt.establish_connection = AsyncMock(return_value=transport)
+            shunt.establish_connection = AsyncMock(side_effect=[first, second])
+            original_error = coordinator._handle_shunt_error
+            def handle_error(error):
+                original_error(error)
+                if isinstance(error, TimeoutError):
+                    failed.set()
+            coordinator._handle_shunt_error = handle_error
             listener = MagicMock()
             coordinator.async_add_listener(listener)
             fail_updates = False
@@ -1667,14 +1768,31 @@ def test_sustained_shunt_with_real_library_subscription() -> None:
             assert coordinator.last_update_success is True
             assert coordinator.device.failure_count == 0
 
-            await coordinator.async_shutdown()
-            assert task.done()
-            transport.stop_notify.assert_awaited_once()
-            transport.disconnect.assert_awaited_once()
-            last_data = dict(coordinator.data)
+            # A silent transport is closed and retried by the same library subscription.
+            subscription = coordinator._shunt_subscription
+            advance += 61
+            await asyncio.wait_for(failed.wait(), 1)
+            assert coordinator.last_update_success is False
+            assert coordinator.device.failure_count == 1
+            assert coordinator.data["shunt_voltage"] == 13.2
+            first.stop_notify.assert_awaited_once()
+            first.disconnect.assert_awaited_once()
+
+            advance += 11
+            await asyncio.wait_for(restarted.wait(), 1)
+            assert coordinator._shunt_subscription is subscription
             payload[25:28] = (14000).to_bytes(3, "big")
             handlers[0](1, payload)
-            assert coordinator.data == last_data
+            assert coordinator.data["shunt_voltage"] == 13.2
+            handlers[1](1, payload)
+            assert coordinator.data["shunt_voltage"] == 14.0
+            assert coordinator.last_update_success is True
+            assert coordinator.device.failure_count == 0
+
+            await coordinator.async_shutdown()
+            assert task.done()
+            second.stop_notify.assert_awaited_once()
+            second.disconnect.assert_awaited_once()
 
         asyncio.run(scenario())
         """
@@ -1755,3 +1873,31 @@ def test_failed_load_write_does_not_publish_success():
     assert coordinator.data == {"load_status": "off"}
     assert not coordinator.last_update_success
     coordinator.async_update_listeners.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("success", "data", "expected"),
+    [
+        (True, {"output_priority": "UTI"}, (1, "UTI")),
+        (False, {"output_priority": "UTI"}, (0, None)),
+        (True, {"battery_voltage": 51.2}, (0, None)),
+        (True, {}, (0, None)),
+    ],
+)
+def test_output_priority_readback_requires_successful_poll(success, data, expected):
+    """Failed or incomplete reads must not advance the Program 01 confirmation."""
+    module = _load_ble_module()
+    coordinator = module.RenogyActiveBluetoothCoordinator(
+        hass=MagicMock(),
+        logger=MagicMock(),
+        address="AA:BB:CC:DD:EE:FF",
+        device_type="inverter",
+        model_hint="RIV4835CSH1S",
+    )
+    coordinator.device = MagicMock(parsed_data=data)
+    coordinator._ble_client.read_device = AsyncMock(
+        return_value=MagicMock(success=success, error=None)
+    )
+
+    assert asyncio.run(coordinator._read_device_data(None)) is success
+    assert coordinator.output_priority_readback == expected

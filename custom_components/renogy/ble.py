@@ -66,6 +66,8 @@ if TYPE_CHECKING:
 
 SHUNT_FORCE_UPDATE_INTERVAL_SECONDS = 300
 SHUNT_STARTUP_READY_TIMEOUT_SECONDS = 30.0
+SHUNT_NOTIFICATION_TIMEOUT_SECONDS = 60.0
+SHUNT_SUBSCRIPTION_RESTART_DELAY_SECONDS = 10.0
 
 
 class RenogyActiveBluetoothCoordinator(
@@ -125,6 +127,8 @@ class RenogyActiveBluetoothCoordinator(
         )
         self._inverter_diagnostic_cache: dict[str, Any] | None = None
         self.last_poll_time: datetime | None = None
+        # Only completed polls containing Program 01 advance its readback revision.
+        self.output_priority_readback: tuple[int, str | None] = (0, None)
         self.device_data_callback = device_data_callback
         self.logger.debug(
             "Initialized coordinator for %s as %s with %ss interval "
@@ -412,13 +416,11 @@ class RenogyActiveBluetoothCoordinator(
     async def async_shutdown(self) -> None:
         """Stop polling and release any persistent BLE sessions."""
         self.async_stop()
-        if self._shunt_subscription is not None:
-            await self._shunt_subscription.close()
-        if self._shunt_listener_task is not None:
-            try:
-                await self._shunt_listener_task
-            except asyncio.CancelledError:
-                pass
+        if (task := self._shunt_listener_task) is not None:
+            # The supervisor owns cleanup. A shutdown timeout must not cancel it again.
+            await asyncio.wait({task})
+            if not task.cancelled():
+                task.result()
             self._shunt_listener_task = None
 
         close_client = getattr(self._ble_client, "close", None)
@@ -772,21 +774,41 @@ class RenogyActiveBluetoothCoordinator(
         return device if device.should_retry_connection else None
 
     async def _shunt_notification_loop(self) -> None:
-        """Own the HA task while the library owns the sustained BLE session."""
+        """Supervise Home Assistant's sustained subscription without owning BLE I/O."""
         await self._async_wait_for_shunt_startup_ready()
         client = cast("ShuntBleClient", self._ble_client)
-        self._shunt_subscription = client.subscribe(
-            resolve_device=self._resolve_shunt_device,
-            rediscover_device=lambda address: bluetooth.async_ble_device_from_address(
-                self.hass, address, connectable=True
-            ),
-            on_update=self._publish_sustained_shunt_update,
-            on_error=self._handle_shunt_error,
-        )
-        try:
-            await self._shunt_subscription.run()
-        finally:
-            await self._shunt_subscription.close()
+
+        while True:
+            try:
+                subscription = client.subscribe(
+                    resolve_device=self._resolve_shunt_device,
+                    rediscover_device=lambda address: (
+                        bluetooth.async_ble_device_from_address(
+                            self.hass, address, connectable=True
+                        )
+                    ),
+                    on_update=self._publish_sustained_shunt_update,
+                    on_error=self._handle_shunt_error,
+                    notification_timeout=SHUNT_NOTIFICATION_TIMEOUT_SECONDS,
+                )
+                self._shunt_subscription = subscription
+                try:
+                    await subscription.run()
+                finally:
+                    try:
+                        await subscription.close()
+                    finally:
+                        self._shunt_subscription = None
+                raise RuntimeError("Subscription exited")
+            except Exception as err:
+                self._handle_shunt_error(err)
+                self.logger.warning(
+                    "Smart Shunt subscription for %s stopped: %s; restarting",
+                    self.address,
+                    err,
+                )
+
+            await asyncio.sleep(SHUNT_SUBSCRIPTION_RESTART_DELAY_SECONDS)
 
     async def _read_device_data(
         self, service_info: BluetoothServiceInfoBleak | None
@@ -843,6 +865,12 @@ class RenogyActiveBluetoothCoordinator(
                         dict(device.parsed_data)
                     )
                     self.data = dict(device.parsed_data)
+                    output_priority = device.parsed_data.get("output_priority")
+                    if isinstance(output_priority, str):
+                        self.output_priority_readback = (
+                            self.output_priority_readback[0] + 1,
+                            output_priority,
+                        )
                     self.logger.debug("Updated coordinator data: %s", self.data)
                     self._warn_if_model_mismatch()
 

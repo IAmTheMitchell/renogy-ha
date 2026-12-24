@@ -61,6 +61,9 @@ KEY_PV_VOLTAGE = "pv_voltage"
 KEY_PV_CURRENT = "pv_current"
 KEY_PV_POWER = "pv_power"
 KEY_MAX_CHARGING_POWER_TODAY = "max_charging_power_today"
+# The controller reports its own daily current extremes.
+KEY_MAX_CHARGING_CURRENT_TODAY = "max_charging_current_today"
+KEY_MAX_DISCHARGING_CURRENT_TODAY = "max_discharging_current_today"
 KEY_POWER_GENERATION_TODAY = "power_generation_today"
 KEY_POWER_GENERATION_TOTAL = "power_generation_total"
 
@@ -81,6 +84,7 @@ KEY_TOTAL_CHARGING_CURRENT = "total_charging_current"
 KEY_ALTERNATOR_VOLTAGE = "alternator_voltage"
 KEY_ALTERNATOR_CURRENT = "alternator_current"
 KEY_ALTERNATOR_POWER = "alternator_power"
+KEY_COMBINED_INPUT_POWER = "combined_input_power"
 KEY_SOLAR_VOLTAGE = "solar_voltage"
 KEY_SOLAR_CURRENT = "solar_current"
 KEY_SOLAR_POWER = "solar_power"
@@ -334,11 +338,33 @@ SHUNT300_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
 # DCC parameter keys exposed as sensors.
 KEY_SYSTEM_VOLTAGE = "system_voltage"
 
+# Charge-controller parameter keys exposed as sensors (the block's read-only
+# members; the writable ones are number entities).
+KEY_END_OF_CHARGE_SOC = "end_of_charge_soc"
+KEY_END_OF_DISCHARGE_SOC = "end_of_discharge_soc"
+KEY_LOAD_WORKING_MODE = "load_working_mode"
+
 
 BATTERY_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
     RenogyBLESensorDescription(
         key=KEY_BATTERY_VOLTAGE,
         name="Battery Voltage",
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_DAILY_MIN_BATTERY_VOLTAGE,
+        name="Min Battery Voltage Today",
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_DAILY_MAX_BATTERY_VOLTAGE,
+        name="Max Battery Voltage Today",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -428,6 +454,22 @@ PV_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=0,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_MAX_CHARGING_CURRENT_TODAY,
+        name="Max Charging Current Today",
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_MAX_DISCHARGING_CURRENT_TODAY,
+        name="Max Discharging Current Today",
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
     ),
     RenogyBLESensorDescription(
         key=KEY_POWER_GENERATION_TODAY,
@@ -520,6 +562,40 @@ CONTROLLER_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=0,
+    ),
+)
+
+# Read-only charge-controller parameters exposed as diagnostics.
+# They ride along in the same 0xE003-0xE014 read as the writable ones.
+CONTROLLER_PARAMETER_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
+    RenogyBLESensorDescription(
+        key=KEY_SYSTEM_VOLTAGE,
+        name="System Voltage",
+        device_class=None,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        # The library supplies "auto" or a numeric nominal bank voltage.
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_END_OF_CHARGE_SOC,
+        name="End of Charge SOC",
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=None,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_END_OF_DISCHARGE_SOC,
+        name="End of Discharge SOC",
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=None,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_LOAD_WORKING_MODE,
+        name="Load Working Mode",
+        device_class=None,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
 )
 
@@ -637,6 +713,14 @@ DCC_STATUS_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
         key=KEY_CHARGING_MODE,
         name="Charging Mode",
         device_class=None,
+    ),
+    RenogyBLESensorDescription(
+        key=KEY_COMBINED_INPUT_POWER,
+        name="Combined Input Power",
+        native_unit_of_measurement=UnitOfPower.WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
     ),
     RenogyBLESensorDescription(
         key=KEY_OUTPUT_POWER,
@@ -1056,6 +1140,7 @@ SENSORS_BY_DEVICE_TYPE = {
         "PV": PV_SENSORS,
         "Load": LOAD_SENSORS,
         "Controller": CONTROLLER_SENSORS,
+        "Parameters": CONTROLLER_PARAMETER_SENSORS,
     },
     DeviceType.DCC.value: {
         "Battery": DCC_BATTERY_SENSORS,
@@ -1165,7 +1250,8 @@ def create_entities_helper(
 class RenogyBLESensor(PassiveBluetoothCoordinatorEntity, RestoreEntity, SensorEntity):
     """Representation of a Renogy BLE sensor."""
 
-    entity_description: RenogyBLESensorDescription
+    # This entity only assigns its specialized description in __init__.
+    entity_description: RenogyBLESensorDescription  # ty: ignore[incompatible-mutable-override]
     coordinator: RenogyActiveBluetoothCoordinator
     # Compose the friendly name from the device name so UI device renames
     # cascade to every entity (HA modern naming model).
@@ -1320,8 +1406,10 @@ class RenogyBLESensor(PassiveBluetoothCoordinatorEntity, RestoreEntity, SensorEn
             )
         return is_entity_available(self.coordinator, self._device)
 
+    # HA uses writable cached properties; keep live state reads uncached.
+    # The targeted ty ignores preserve this supported entity pattern.
     @property
-    def native_value(self) -> Any:
+    def native_value(self) -> Any:  # ty: ignore[incompatible-property-override]
         """Return the sensor's value."""
         # Use cached value if available
         if self._attr_native_value is not None:
@@ -1434,7 +1522,7 @@ class RenogyBLESensor(PassiveBluetoothCoordinatorEntity, RestoreEntity, SensorEn
         self.async_write_ha_state()
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
+    def extra_state_attributes(self) -> Dict[str, Any]:  # ty: ignore[incompatible-property-override]
         """Return additional state attributes."""
         if self.entity_description.key in RIV_DIAGNOSTIC_KEYS:
             metadata = (self.coordinator.data or {}).get("riv_diagnostics", {})
