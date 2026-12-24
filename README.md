@@ -44,7 +44,7 @@ debug logs, and a comparison with the Renogy app.
 - Monitor solar panel (PV) performance metrics
 - Monitor load status and statistics
 - Monitor inverter AC output, frequency, load power, temperature, and diagnostic metadata
-- Monitor Smart Shunt voltage, current, power, state of charge, and derived energy
+- Monitor Smart Shunt voltage, current, power, state of charge, probe temperature, and derived energy
 - Turn the DC load output on/off (supported controllers only)
 - Configure supported DCC charging parameters, battery type, and maximum current
 - Configure a charge controller's battery type and charging parameters (voltages, timing, equalization interval)
@@ -202,6 +202,7 @@ sensors.
 - Shunt Power
 - Shunt State of Charge
 - Shunt Charge Status
+- Shunt Temperature (external probe)
 - Shunt Energy
 
 > **Caution:** Shunt support is experimental.
