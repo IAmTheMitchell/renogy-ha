@@ -1666,15 +1666,15 @@ wheels = [
 
 [[package]]
 name = "renogy-ble"
-version = "2.13.0"
+version = "2.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bleak" },
     { name = "bleak-retry-connector" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/88/36/5a54dc43d1b6605d98c9b3264ea7e4ca7d0da9214b58cc60a4283f20d4ad/renogy_ble-2.13.0.tar.gz", hash = "sha256:33a5d96de8afca786c25256bcc1b19600928f9eae2d6963ba538689ec6079fc1", size = 140905, upload-time = "2026-12-13T21:59:33.152Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cf/66/424bc765a1b5e39d92bcddf6a3ddebc8977de4ed19f3f70daf48f58bf3f9/renogy_ble-2.13.1.tar.gz", hash = "sha256:85e472774c72179635851580f5b4cb166a94632922041f0a36a9d08fdf8e60e5", size = 141313, upload-time = "2026-12-24T18:04:57.585Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f9/dc/15e2626f78271d092185e17c92214014a3d90bd79c675968f872a93a6975/renogy_ble-2.13.0-py3-none-any.whl", hash = "sha256:6cf25015a5139671df473be910f41bd6f9a5967bb860b18c00aafddffeccea94", size = 57058, upload-time = "2026-12-13T21:59:32.168Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/51/e274371f1ae9acb3a1bf40b6ae991157fe3357e34fb601381402b4fa0fa1/renogy_ble-2.13.1-py3-none-any.whl", hash = "sha256:f91755ffede809924a79c51ed4c2597048fbc5ba2935cd000da9a18f48b55ea9", size = 57119, upload-time = "2026-12-24T18:04:56.331Z" },
 ]
 
 [[package]]
@@ -1697,7 +1697,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "homeassistant", specifier = ">=2026.3.0" },
-    { name = "renogy-ble", specifier = "==2.13.0" },
+    { name = "renogy-ble", specifier = "==2.13.1" },
 ]
 
 [package.metadata.requires-dev]
