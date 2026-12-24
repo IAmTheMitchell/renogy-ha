@@ -257,6 +257,14 @@ SHUNT300_SENSORS: tuple[RenogyBLESensorDescription, ...] = (
         suggested_display_precision=1,
     ),
     RenogyBLESensorDescription(
+        key=KEY_BATTERY_TEMPERATURE,
+        name="Shunt Temperature",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+    ),
+    RenogyBLESensorDescription(
         key=KEY_SHUNT_ENERGY_CHARGED_TOTAL,
         name="Shunt Charged Energy",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,

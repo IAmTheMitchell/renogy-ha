@@ -375,6 +375,37 @@ def test_sensor_setup_does_not_wait_for_unknown_device_name() -> None:
     async_add_entities.assert_called_once_with(["entity"])
 
 
+def test_shunt_temperature_uses_library_probe_reading() -> None:
+    """Expose the decoded probe temperature and preserve missing readings."""
+    sensor_module = _load_sensor_module()
+    coordinator = MagicMock(
+        address="AA:BB:CC:DD:EE:FF",
+        device=None,
+        data={"battery_temperature": -5.5},
+    )
+    entities = sensor_module.create_entities_helper(
+        coordinator, None, sensor_module.DeviceType.SHUNT300.value
+    )
+    (temperature,) = [
+        entity
+        for entity in entities
+        if entity.entity_description.key == "battery_temperature"
+    ]
+    description = temperature.entity_description
+    assert description.device_class == sensor_module.SensorDeviceClass.TEMPERATURE
+    assert (
+        description.native_unit_of_measurement
+        == sensor_module.UnitOfTemperature.CELSIUS
+    )
+    assert description.state_class == sensor_module.SensorStateClass.MEASUREMENT
+    assert description.suggested_display_precision == 1
+    assert description.value_fn is None
+    assert temperature.native_value == -5.5
+    coordinator.data["battery_temperature"] = None
+    temperature._handle_coordinator_update()
+    assert temperature.native_value is None
+
+
 def test_shunt_energy_sensors_use_total_increasing_state_class() -> None:
     """Ensure shunt energy total sensors use a valid monotonic state class."""
     sensor_module = _load_sensor_module()
