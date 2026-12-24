@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## [0.13.1](https://github.com/IAmTheMitchell/renogy-ha/compare/v0.13.0...v0.13.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* restart Smart Shunt subscription when notifications stall ([#304](https://github.com/IAmTheMitchell/renogy-ha/issues/304)) ([7283f2c](https://github.com/IAmTheMitchell/renogy-ha/commit/7283f2c483ab8689ce25a3f5e2208ccf470cbc0a))
+
 ## [0.13.0](https://github.com/IAmTheMitchell/renogy-ha/compare/v0.12.0...v0.13.0) (2026-11-26)
 
 
