@@ -23,7 +23,7 @@ jobs:
       prs_created: ${{ steps.release-please.outputs.prs_created }}
       prs: ${{ steps.release-please.outputs.prs }}
     steps:
-      - uses: googleapis/release-please-action@v5.0.2
+      - uses: googleapis/release-please-action@v5.0.4
         id: release-please
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
